@@ -34,6 +34,13 @@ _SCHEMA_SQL = (
     "snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_key TEXT NOT NULL, "
     "rule_version INTEGER NOT NULL, digest TEXT NOT NULL, "
     "ring_summary_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);",
+    "CREATE TABLE IF NOT EXISTS runtime_checkpoints ("
+    "checkpoint_key TEXT PRIMARY KEY, rule_version INTEGER NOT NULL, "
+    "payload_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);",
+    "CREATE TABLE IF NOT EXISTS batch_samples ("
+    "batch_key TEXT NOT NULL, rule_version INTEGER NOT NULL, "
+    "sample_json TEXT NOT NULL, seq INTEGER NOT NULL, "
+    "PRIMARY KEY (batch_key, seq));",
 )
 
 
@@ -153,79 +160,95 @@ class DairySnapWalStore:
         sample_count: int,
         watermark_ms: int,
         ring_summary: dict[str, Any],
+        external_tx: bool = False,
     ) -> WalCommitResult:
-        """Idempotently commit a batch snapshot with optimistic rule-version check."""
+        """Idempotently commit a batch snapshot with optimistic rule-version check.
+
+        When ``external_tx`` is True the caller already holds the IMMEDIATE
+        transaction (and the store lock); no nested BEGIN/COMMIT is issued so
+        the batch row, snapshot, samples, and runtime checkpoints commit
+        atomically as one unit.
+        """
         canonical_json = json.dumps(ring_summary, sort_keys=True, separators=(",", ":"))
         digest = hashlib.sha256(
             f"{batch_key}|v{expected_rule_version}|{canonical_json}".encode("utf-8")
         ).hexdigest()[:24]
 
+        def _run() -> WalCommitResult:
+            existing = self._conn.execute(
+                "SELECT * FROM ring_commits WHERE batch_key = ?;", (batch_key,)
+            ).fetchone()
+            if existing is not None:
+                snap = self._conn.execute(
+                    "SELECT snapshot_id FROM tower_snapshots WHERE batch_key = ? "
+                    "ORDER BY snapshot_id DESC LIMIT 1;",
+                    (batch_key,),
+                ).fetchone()
+                return WalCommitResult(
+                    batch_key=batch_key,
+                    rule_version=int(existing["rule_version"]),
+                    digest=str(existing["payload_digest"]),
+                    idempotent_replay=True,
+                    snapshot_id=int(snap["snapshot_id"]) if snap else 0,
+                )
+
+            active_row = self._conn.execute(
+                "SELECT rule_version FROM dairy_rules WHERE is_active = 1 LIMIT 1;"
+            ).fetchone()
+            active_ver = int(active_row["rule_version"]) if active_row else -1
+            if active_ver != expected_rule_version:
+                raise VersionConflictError(expected_rule_version, active_ver)
+
+            now_ms = _now_ms()
+            self._conn.execute(
+                "INSERT INTO ring_commits (batch_key, rule_version, sample_count, "
+                "payload_digest, watermark_ms, retracted, committed_at_ms) "
+                "VALUES (?, ?, ?, ?, ?, 0, ?);",
+                (batch_key, active_ver, sample_count, digest, watermark_ms, now_ms),
+            )
+            cursor = self._conn.execute(
+                "INSERT INTO tower_snapshots (batch_key, rule_version, digest, "
+                "ring_summary_json, created_at_ms) VALUES (?, ?, ?, ?, ?);",
+                (batch_key, active_ver, digest, canonical_json, now_ms),
+            )
+            return WalCommitResult(
+                batch_key=batch_key,
+                rule_version=active_ver,
+                digest=digest,
+                idempotent_replay=False,
+                snapshot_id=int(cursor.lastrowid),
+            )
+
+        if external_tx:
+            return _run()
+
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
-                existing = self._conn.execute(
-                    "SELECT * FROM ring_commits WHERE batch_key = ?;", (batch_key,)
-                ).fetchone()
-                if existing is not None:
-                    snap = self._conn.execute(
-                        "SELECT snapshot_id FROM tower_snapshots WHERE batch_key = ? "
-                        "ORDER BY snapshot_id DESC LIMIT 1;",
-                        (batch_key,),
-                    ).fetchone()
-                    self._conn.execute("COMMIT;")
-                    return WalCommitResult(
-                        batch_key=batch_key,
-                        rule_version=int(existing["rule_version"]),
-                        digest=str(existing["payload_digest"]),
-                        idempotent_replay=True,
-                        snapshot_id=int(snap["snapshot_id"]) if snap else 0,
-                    )
-
-                active_row = self._conn.execute(
-                    "SELECT rule_version FROM dairy_rules WHERE is_active = 1 LIMIT 1;"
-                ).fetchone()
-                active_ver = int(active_row["rule_version"]) if active_row else -1
-                if active_ver != expected_rule_version:
-                    self._conn.execute("ROLLBACK;")
-                    raise VersionConflictError(expected_rule_version, active_ver)
-
-                now_ms = _now_ms()
-                self._conn.execute(
-                    "INSERT INTO ring_commits (batch_key, rule_version, sample_count, "
-                    "payload_digest, watermark_ms, retracted, committed_at_ms) "
-                    "VALUES (?, ?, ?, ?, ?, 0, ?);",
-                    (batch_key, active_ver, sample_count, digest, watermark_ms, now_ms),
-                )
-                cursor = self._conn.execute(
-                    "INSERT INTO tower_snapshots (batch_key, rule_version, digest, "
-                    "ring_summary_json, created_at_ms) VALUES (?, ?, ?, ?, ?);",
-                    (batch_key, active_ver, digest, canonical_json, now_ms),
-                )
+                result = _run()
                 self._conn.execute("COMMIT;")
-                return WalCommitResult(
-                    batch_key=batch_key,
-                    rule_version=active_ver,
-                    digest=digest,
-                    idempotent_replay=False,
-                    snapshot_id=int(cursor.lastrowid),
-                )
-            except VersionConflictError:
-                raise
+                return result
             except Exception:
                 self._conn.execute("ROLLBACK;")
                 raise
 
-    def mark_batch_retracted(self, batch_key: str) -> bool:
+    def mark_batch_retracted(self, batch_key: str, external_tx: bool = False) -> bool:
         """Mark a previously committed shard batch as retracted."""
+        def _run() -> bool:
+            cur = self._conn.execute(
+                "UPDATE ring_commits SET retracted = 1 WHERE batch_key = ? AND retracted = 0;",
+                (batch_key,),
+            )
+            return cur.rowcount > 0
+
+        if external_tx:
+            return _run()
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
-                cur = self._conn.execute(
-                    "UPDATE ring_commits SET retracted = 1 WHERE batch_key = ? AND retracted = 0;",
-                    (batch_key,),
-                )
+                changed = _run()
                 self._conn.execute("COMMIT;")
-                return cur.rowcount > 0
+                return changed
             except Exception:
                 self._conn.execute("ROLLBACK;")
                 raise
@@ -273,6 +296,105 @@ class DairySnapWalStore:
                 ring_summary=json.loads(str(row["ring_summary_json"])),
                 created_at_ms=int(row["created_at_ms"]),
             )
+
+    # ------------------------------------------------------------------
+    # Runtime checkpoints and batch sample persistence (restart resume)
+    # ------------------------------------------------------------------
+
+    def begin_commit(self) -> None:
+        """Acquire the explicit IMMEDIATE write lock for a pipeline commit."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+
+    def find_commit(self, batch_key: str) -> RingCommitRecord | None:
+        """Read-only lookup of a previously committed batch key."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM ring_commits WHERE batch_key = ?;", (batch_key,)
+            ).fetchone()
+        if row is None:
+            return None
+        return RingCommitRecord(
+            batch_key=str(row["batch_key"]),
+            rule_version=int(row["rule_version"]),
+            sample_count=int(row["sample_count"]),
+            payload_digest=str(row["payload_digest"]),
+            watermark_ms=int(row["watermark_ms"]),
+            retracted=bool(row["retracted"]),
+            committed_at_ms=int(row["committed_at_ms"]),
+        )
+
+    def commit_tx(self) -> None:
+        with self._lock:
+            self._conn.execute("COMMIT;")
+
+    def rollback_tx(self) -> None:
+        with self._lock:
+            self._conn.execute("ROLLBACK;")
+
+    def upsert_runtime_checkpoint(
+        self, checkpoint_key: str, rule_version: int, payload: dict[str, Any]
+    ) -> None:
+        """Persist a streaming runtime component checkpoint (caller owns tx)."""
+        payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        self._conn.execute(
+            "INSERT INTO runtime_checkpoints (checkpoint_key, rule_version, "
+            "payload_json, updated_at_ms) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(checkpoint_key) DO UPDATE SET rule_version = excluded.rule_version, "
+            "payload_json = excluded.payload_json, updated_at_ms = excluded.updated_at_ms;",
+            (checkpoint_key, rule_version, payload_json, _now_ms()),
+        )
+
+    def get_runtime_checkpoint(self, checkpoint_key: str) -> dict[str, Any] | None:
+        """Fetch a persisted runtime checkpoint payload if present."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json FROM runtime_checkpoints WHERE checkpoint_key = ?;",
+                (checkpoint_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        return json.loads(str(row["payload_json"]))
+
+    def save_batch_samples(
+        self,
+        batch_key: str,
+        rule_version: int,
+        sample_dicts: list[dict[str, Any]],
+    ) -> None:
+        """Persist the valid raw samples of a committed batch (caller owns tx)."""
+        rows = [
+            (batch_key, rule_version, json.dumps(d, sort_keys=True, separators=(",", ":")), seq)
+            for seq, d in enumerate(sample_dicts)
+        ]
+        self._conn.executemany(
+            "INSERT OR REPLACE INTO batch_samples "
+            "(batch_key, rule_version, sample_json, seq) VALUES (?, ?, ?, ?);",
+            rows,
+        )
+
+    def load_batch_samples(self, batch_key: str) -> list[dict[str, Any]]:
+        """Reload the persisted valid raw samples for one committed batch."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT sample_json FROM batch_samples WHERE batch_key = ? ORDER BY seq;",
+                (batch_key,),
+            ).fetchall()
+        return [json.loads(str(r["sample_json"])) for r in rows]
+
+    def has_batch_samples(self, batch_key: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM batch_samples WHERE batch_key = ? LIMIT 1;",
+                (batch_key,),
+            ).fetchone()
+        return row is not None
+
+    def delete_batch_samples(self, batch_key: str) -> None:
+        """Remove persisted samples once a batch is retracted (caller owns tx)."""
+        self._conn.execute(
+            "DELETE FROM batch_samples WHERE batch_key = ?;", (batch_key,)
+        )
 
     def close(self) -> None:
         """Close the underlying SQLite connection."""

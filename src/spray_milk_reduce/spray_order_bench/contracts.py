@@ -67,6 +67,9 @@ class FaultReplayResult:
     grad_version_isolated: bool
     late_retraction_max_delta: float
     extreme_scorch_weights_finite: bool
+    reading_guard_parity_delta: float = 0.0
+    quarantine_parity_delta: float = 0.0
+    restart_resume_max_delta: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -77,4 +80,7 @@ class FaultReplayResult:
             "grad_version_isolated": self.grad_version_isolated,
             "late_retraction_max_delta": self.late_retraction_max_delta,
             "extreme_scorch_weights_finite": self.extreme_scorch_weights_finite,
+            "reading_guard_parity_delta": self.reading_guard_parity_delta,
+            "quarantine_parity_delta": self.quarantine_parity_delta,
+            "restart_resume_max_delta": self.restart_resume_max_delta,
         }

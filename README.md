@@ -32,15 +32,16 @@ PYTHONPATH=src python3 -m spray_milk_reduce.cli serve --host 127.0.0.1 --port 80
 
 ## 系统架构与模块职责
 
-代码位于 `src/spray_milk_reduce/`，按单向无环依赖（DAG）划分为 7 个独立业务子包与顶层编排层，跨模块仅通过公开契约 `contracts.py` 与服务门面 `service.py` 交互：
+代码位于 `src/spray_milk_reduce/`，按单向无环依赖（DAG）划分为 8 个独立业务子包与顶层编排层，跨模块仅通过公开契约 `contracts.py` 与服务门面 `service.py` 交互：
 
 1. `atomizer_run_feed`：离心雾化盘与干燥塔环采样流接入、因果水位过滤、CIP 清洗/填充/哨兵掩码隔离与规范键排序。
 2. `powder_humid_norm`：高基线乳粉含水率与进风热焓中心化归一化、零方差与空塔环保护，以及规则版本标定参数绑定。
 3. `tower_ring_reduce`：干燥塔上/中/下三环规范键二叉树双精度补偿归约、五态切批/重排等价聚合与迟到分片精确撤回。
 4. `inlet_temp_accum`：进排风温差控制梯度微批累积、确定性 L2 范数限幅、版本绑定衰减调度与换版/回滚缓冲区隔离。
-5. `scorch_drift_fence`：焦粉斑点与黏壁漂移监测、极端得分防上下溢偏移归一权重计算与离群环区隔离动作生成。
-6. `dairy_snap_wal`：基于 SQLite WAL 的标定快照存储（`dairy_rules`、`ring_commits`、`tower_snapshots`），提供 `BEGIN IMMEDIATE` 乐观锁、幂等重放、撤回标记与版本回滚。
-7. `spray_order_bench`：单条/微批/整批/乱序/多分片五态等价对拍验证器、故障注入回放与 `tracemalloc` O(N) 内存基线压测。
+5. `scorch_drift_fence`：焦粉斑点与黏壁漂移监测、极端得分防上下溢偏移归一权重计算、离群环区隔离动作生成，以及 `RingQuarantineManager` 有状态迟滞恢复状态机（连续健康批计数驱动系统自动恢复，复发立即重新隔离）。
+6. `reading_quality_guard`：字段级读数质量守卫，对尾温/斑点做哨兵、非有限与跨批恒定卡死（flat-line）屏蔽；坏字段零贡献而不丢弃有效水分，保证五态与重启等价。
+7. `dairy_snap_wal`：基于 SQLite WAL 的标定快照存储（`dairy_rules`、`ring_commits`、`tower_snapshots`、`runtime_checkpoints`、`batch_samples`），提供 `BEGIN IMMEDIATE` 乐观锁、幂等重放、撤回标记、版本回滚与运行时检查点持久化。
+8. `spray_order_bench`：单条/微批/整批/乱序/多分片五态等价对拍验证器、字段守卫与焦粉隔离等价校验、重启续跑等价校验、故障注入回放与 `tracemalloc` O(N) 内存基线压测。
 
 顶层编排包含 `pipeline.py`、`http_api.py`、`cli.py` 与 `__main__.py`。设计细节与第二阶段演进接口见 [docs/DESIGN.md](docs/DESIGN.md) 与 [docs/SPEC.md](docs/SPEC.md)。
 
@@ -50,8 +51,8 @@ PYTHONPATH=src python3 -m spray_milk_reduce.cli serve --host 127.0.0.1 --port 80
 
 - `GET /healthz`：健康检查与活动标定版本状态。
 - `GET /routes`：列出当前注册的全部路由元数据。
-- `POST /api/v1/spray/runs`：提交干燥塔乳粉采样微批，执行水位过滤、中心化归一、分片归约、梯度累积、漂移检测并提交 WAL 快照。
-- `GET /api/v1/spray/state`：查询当前活动规则版本、三环聚合统计、梯度累积器状态与漂移隔离记录。
+- `POST /api/v1/spray/runs`：提交干燥塔乳粉采样微批，执行水位过滤、字段级读数守卫、中心化归一、分片归约、焦粉隔离判定、梯度累积并提交 WAL 快照；响应返回 `scorch_disposition`（隔离/恢复处置）、`reading_quality`（坏读数与卡死审计）与 `quarantined_ring_zones`。
+- `GET /api/v1/spray/state`：查询当前活动规则版本、三环聚合统计、梯度累积器状态、漂移隔离记录与隔离生命周期状态。
 - `GET /api/v1/spray/audit`：查询最近提交批次摘要、幂等重放计数、撤回记录与五态一致性核验结果。
 - `POST /api/v1/spray/rollback`：切换或回滚至目标标定规则版本，并同步隔离旧版本未提交梯度状态。
 

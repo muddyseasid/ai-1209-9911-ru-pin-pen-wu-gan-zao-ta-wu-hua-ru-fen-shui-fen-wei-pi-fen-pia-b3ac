@@ -35,11 +35,16 @@ class ScorchDriftFenceService:
         variance_logit_gain: float = 1.4,
         exhaust_logit_gain: float = 0.3,
         critical_speck_limit: float = 6.5,
+        scorch_speck_floor: float = 4.0,
     ) -> None:
         self._speck_gain = speck_logit_gain
         self._var_gain = variance_logit_gain
         self._exhaust_gain = exhaust_logit_gain
         self._critical_speck_limit = critical_speck_limit
+        # Absolute speck level below which a ring is considered healthy even
+        # if its relative softmax weight exceeds the (small-batch sensitive)
+        # normalized threshold.
+        self._scorch_speck_floor = scorch_speck_floor
         self._last_report: DriftFenceReport | None = None
 
     def compute_stable_weights(self, raw_logits: Mapping[str, float]) -> dict[str, float]:
@@ -95,10 +100,21 @@ class ScorchDriftFenceService:
             if summary.count <= 0:
                 continue
             active_rings.append(z)
-            logit = (
+            # Speck is informative only when at least one valid speck reading
+            # survives the field-level stuck/sentinel mask.
+            speck_term = (
                 self._speck_gain * summary.speck_mean
+                if summary.speck_valid_count > 0
+                else 0.0
+            )
+            logit = (
+                speck_term
                 + self._var_gain * summary.moisture_var
-                + self._exhaust_gain * max(0.0, summary.exhaust_delta_mean)
+                + (
+                    self._exhaust_gain * max(0.0, summary.exhaust_delta_mean)
+                    if summary.exhaust_valid_count > 0
+                    else 0.0
+                )
             )
             raw_logits[z] = logit
 
@@ -121,13 +137,25 @@ class ScorchDriftFenceService:
             w = weights[z]
             over_weight = w >= rule.scorch_threshold and len(active_rings) > 1
             over_speck = summary.speck_mean >= self._critical_speck_limit
-            quarantined = over_weight or over_speck
+            # The relative softmax weight alone is unreliable in small batches
+            # (a perfectly healthy ring can exceed 0.55 with only three
+            # rings). Require corroborating absolute scorch evidence: a valid
+            # elevated speck mean at/above the scorch floor, or the critical
+            # speck hard limit.
+            corroborated = (
+                summary.speck_valid_count > 0
+                and summary.speck_mean >= self._scorch_speck_floor
+            )
+            weight_trigger = over_weight and (corroborated or over_speck)
+            quarantined = weight_trigger or over_speck
             if quarantined:
-                reason = (
-                    "critical_speck_limit"
-                    if over_speck
-                    else f"scorch_weight_exceeds_{rule.scorch_threshold:.2f}"
-                )
+                if over_speck:
+                    reason = "critical_speck_limit"
+                else:
+                    reason = (
+                        f"scorch_weight_exceeds_{rule.scorch_threshold:.2f}"
+                        "_with_elevated_speck"
+                    )
                 actions.append(
                     RingQuarantineAction(
                         ring_zone=z,

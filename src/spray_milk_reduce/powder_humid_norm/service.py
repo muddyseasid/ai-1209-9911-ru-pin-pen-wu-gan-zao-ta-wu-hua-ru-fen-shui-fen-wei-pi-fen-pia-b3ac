@@ -58,13 +58,9 @@ class PowderHumidNormService:
             return False
         if sample.ring_zone not in VALID_RING_ZONES:
             return False
-        nums = (
-            sample.moisture_pct,
-            sample.inlet_enthalpy_kj,
-            sample.exhaust_temp_c,
-            sample.speck_index,
-        )
-        for x in nums:
+        # Only the primary measurements gate whole-sample validity; secondary
+        # exhaust/speck failures are handled by the field-level quality guard.
+        for x in (sample.moisture_pct, sample.inlet_enthalpy_kj):
             if math.isnan(x) or math.isinf(x):
                 return False
         if (

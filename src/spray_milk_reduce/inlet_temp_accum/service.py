@@ -82,9 +82,17 @@ class InletTempAccumService:
             summary = reduction.ring_summaries[z]
             if summary.count <= 0:
                 continue
+            # A ring whose tail-temperature readings are all bad/still must not
+            # feed the exhaust coupling into temperature control; fall back to
+            # the moisture residual alone (zero exhaust contribution).
+            exhaust_count = getattr(summary, "exhaust_valid_count", summary.count)
+            exhaust_term = (
+                self._exhaust_coupling * summary.exhaust_delta_mean
+                if exhaust_count > 0
+                else 0.0
+            )
             grad_contrib = summary.count * (
-                summary.norm_moisture_mean
-                - self._exhaust_coupling * summary.exhaust_delta_mean
+                summary.norm_moisture_mean - exhaust_term
             )
             new_sum, new_comp = _two_sum_acc(
                 self._acc_sum[z], self._acc_comp[z], grad_contrib
@@ -188,3 +196,28 @@ class InletTempAccumService:
             version_isolation_resets=self._version_resets,
             ring_temp_offsets_c=dict(self._ring_offsets),
         )
+
+    def export_checkpoint(self) -> dict:
+        """Serialize constant-size accumulator state for WAL persistence."""
+        return {
+            "rule_version": self._rule_version,
+            "step_count": self._step_count,
+            "version_resets": self._version_resets,
+            "ring_offsets": dict(self._ring_offsets),
+            "pending_batches": self._pending_batches,
+            "acc_sum": dict(self._acc_sum),
+            "acc_comp": dict(self._acc_comp),
+            "acc_count": dict(self._acc_count),
+        }
+
+    def load_checkpoint(self, payload: dict) -> None:
+        """Rebuild accumulator state from a WAL checkpoint."""
+        self._rule_version = int(payload["rule_version"])
+        self._step_count = int(payload.get("step_count", 0))
+        self._version_resets = int(payload.get("version_resets", 0))
+        self._ring_offsets = {z: float(payload["ring_offsets"][z]) for z in _RINGS}
+        self._pending_batches = int(payload.get("pending_batches", 0))
+        self._acc_sum = {z: float(payload.get("acc_sum", {}).get(z, 0.0)) for z in _RINGS}
+        self._acc_comp = {z: float(payload.get("acc_comp", {}).get(z, 0.0)) for z in _RINGS}
+        self._acc_count = {z: int(payload.get("acc_count", {}).get(z, 0)) for z in _RINGS}
+        self._last_step = None

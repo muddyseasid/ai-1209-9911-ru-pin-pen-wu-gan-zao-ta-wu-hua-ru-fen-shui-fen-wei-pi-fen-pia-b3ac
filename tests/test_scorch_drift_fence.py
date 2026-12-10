@@ -56,10 +56,13 @@ class TestScorchDriftFence(unittest.TestCase):
         self.assertAlmostEqual(report.weight_sum, 1.0, places=12)
 
     def test_rule_scorch_threshold_controls_quarantine_sensitivity(self) -> None:
+        # Lower ring carries an elevated (but sub-critical) speck level so the
+        # relative-weight gate can still quarantine once corroborated by an
+        # absolute scorch signal; a healthy ring is never gated on weight alone.
         samples = [
             SpraySample("U1", "NZ-01", "upper", 1000, 3.2, 1e9 + 520.0, 86.0, 1.0),
             SpraySample("M1", "NZ-02", "middle", 1001, 3.2, 1e9 + 520.0, 86.0, 1.0),
-            SpraySample("L1", "NZ-03", "lower", 1002, 3.3, 1e9 + 520.0, 88.0, 2.2),
+            SpraySample("L1", "NZ-03", "lower", 1002, 3.3, 1e9 + 520.0, 88.0, 4.6),
         ]
         normed = self.norm.normalize_batch("thr", samples, self.rule)
         reduced = self.reducer.reduce_batch(normed.samples, self.rule)
@@ -69,6 +72,22 @@ class TestScorchDriftFence(unittest.TestCase):
         r_relaxed = self.svc.evaluate_reduction(reduced, relaxed_rule)
         self.assertEqual(len(r_strict.quarantined_actions), 1)
         self.assertEqual(len(r_relaxed.quarantined_actions), 0)
+
+    def test_healthy_ring_not_quarantined_on_relative_weight_alone(self) -> None:
+        # With only three small rings a healthy low-speck ring can exceed the
+        # normalized weight threshold; the absolute scorch floor must veto it.
+        samples = [
+            SpraySample("U1", "NZ-01", "upper", 1000, 3.2, 1e9 + 520.0, 86.0, 1.0),
+            SpraySample("M1", "NZ-02", "middle", 1001, 3.1, 1e9 + 520.0, 85.0, 1.1),
+            SpraySample("L1", "NZ-03", "lower", 1002, 3.3, 1e9 + 520.0, 88.0, 1.5),
+            SpraySample("L2", "NZ-03", "lower", 1003, 3.2, 1e9 + 520.0, 88.0, 1.4),
+        ]
+        normed = self.norm.normalize_batch("healthy", samples, self.rule)
+        reduced = self.reducer.reduce_batch(normed.samples, self.rule)
+        strict_rule = DairyRuleVersion(rule_version=1, scorch_threshold=0.45)
+        report = self.svc.evaluate_reduction(reduced, strict_rule)
+        self.assertEqual(report.quarantined_actions, ())
+        self.assertFalse(any(s.quarantined for s in report.ring_scores.values()))
 
     def test_bounded_ratio_guards_zero_and_nan(self) -> None:
         self.assertEqual(self.svc.compute_bounded_ratio(0.0, 0.0), 0.0)

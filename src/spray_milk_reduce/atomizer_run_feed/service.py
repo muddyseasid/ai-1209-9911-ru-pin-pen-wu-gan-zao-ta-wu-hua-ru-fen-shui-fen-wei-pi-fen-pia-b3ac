@@ -18,18 +18,18 @@ _ZONE_SET = frozenset(VALID_RING_ZONES)
 
 
 def _is_finite_reading(sample: SpraySample, sentinel_floor: float) -> bool:
-    """Check that numeric readings are finite and above sentinel floor."""
-    values = (
-        sample.moisture_pct,
-        sample.inlet_enthalpy_kj,
-        sample.exhaust_temp_c,
-        sample.speck_index,
-    )
-    for val in values:
+    """Check the primary measurements (moisture & enthalpy) are usable.
+
+    Secondary readings (tail/exhaust temperature and speck index) are NOT
+    grounds for whole-sample rejection: a distorted exhaust or speck value is
+    isolated at field granularity downstream so the trustworthy moisture
+    reading still enters the moisture summary.
+    """
+    for val in (sample.moisture_pct, sample.inlet_enthalpy_kj):
         if math.isnan(val) or math.isinf(val):
             return False
-    if sample.moisture_pct <= sentinel_floor or sample.inlet_enthalpy_kj <= sentinel_floor:
-        return False
+        if val <= sentinel_floor:
+            return False
     return True
 
 

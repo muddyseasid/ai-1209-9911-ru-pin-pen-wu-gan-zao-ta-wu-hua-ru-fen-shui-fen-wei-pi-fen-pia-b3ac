@@ -3,9 +3,27 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 DoubleDouble = tuple[float, float]
+
+
+class ReducibleSample(Protocol):
+    """Structural type shared by plain and field-guarded normalized samples."""
+
+    sample_id: str
+    nozzle_id: str
+    ring_zone: str
+    event_ts_ms: int
+    rule_version: int
+    moisture_pct: float
+    inlet_enthalpy_kj: float
+    norm_moisture: float
+    norm_enthalpy: float
+    exhaust_delta_norm: float
+    speck_index: float
+
+    def canonical_key(self) -> tuple[str, int, str, str]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,8 +40,10 @@ class RingAccumulatorState:
     enthalpy_mean_dd: DoubleDouble
     exhaust_delta_sum_dd: DoubleDouble
     speck_sum_dd: DoubleDouble
+    exhaust_valid_count: int = 0
+    speck_valid_count: int = 0
 
-    def to_summary(self) -> RingReductionSummary:
+    def to_summary(self) -> "RingReductionSummary":
         """Project exact double-double state to rounded float summary."""
         if self.count <= 0:
             return RingReductionSummary(
@@ -37,6 +57,8 @@ class RingAccumulatorState:
                 enthalpy_mean=0.0,
                 exhaust_delta_mean=0.0,
                 speck_mean=0.0,
+                exhaust_valid_count=0,
+                speck_valid_count=0,
             )
         m_mean = self.moisture_mean_dd[0] + self.moisture_mean_dd[1]
         m_var = max(0.0, (self.moisture_ssq_dd[0] + self.moisture_ssq_dd[1]) / self.count)
@@ -46,8 +68,17 @@ class RingAccumulatorState:
             (self.norm_moisture_ssq_dd[0] + self.norm_moisture_ssq_dd[1]) / self.count,
         )
         e_mean = self.enthalpy_mean_dd[0] + self.enthalpy_mean_dd[1]
-        ex_mean = (self.exhaust_delta_sum_dd[0] + self.exhaust_delta_sum_dd[1]) / self.count
-        sp_mean = (self.speck_sum_dd[0] + self.speck_sum_dd[1]) / self.count
+        ex_mean = (
+            (self.exhaust_delta_sum_dd[0] + self.exhaust_delta_sum_dd[1])
+            / self.exhaust_valid_count
+            if self.exhaust_valid_count > 0
+            else 0.0
+        )
+        sp_mean = (
+            (self.speck_sum_dd[0] + self.speck_sum_dd[1]) / self.speck_valid_count
+            if self.speck_valid_count > 0
+            else 0.0
+        )
         return RingReductionSummary(
             ring_zone=self.ring_zone,
             rule_version=self.rule_version,
@@ -59,6 +90,8 @@ class RingAccumulatorState:
             enthalpy_mean=e_mean,
             exhaust_delta_mean=ex_mean,
             speck_mean=sp_mean,
+            exhaust_valid_count=self.exhaust_valid_count,
+            speck_valid_count=self.speck_valid_count,
         )
 
 
@@ -76,6 +109,8 @@ class RingReductionSummary:
     enthalpy_mean: float
     exhaust_delta_mean: float
     speck_mean: float
+    exhaust_valid_count: int = 0
+    speck_valid_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -89,6 +124,8 @@ class RingReductionSummary:
             "enthalpy_mean": round(self.enthalpy_mean, 6),
             "exhaust_delta_mean": round(self.exhaust_delta_mean, 12),
             "speck_mean": round(self.speck_mean, 12),
+            "exhaust_valid_count": self.exhaust_valid_count,
+            "speck_valid_count": self.speck_valid_count,
         }
 
 
@@ -101,11 +138,13 @@ class TowerReductionOutput:
     ring_states: dict[str, RingAccumulatorState]
     ring_summaries: dict[str, RingReductionSummary]
     pack_strategy: str = "canonical_ring"
+    excluded_ring_zones: tuple[str, ...] = ()
 
     def to_summary_dict(self) -> dict[str, Any]:
         return {
             "rule_version": self.rule_version,
             "total_valid_count": self.total_valid_count,
+            "excluded_ring_zones": list(self.excluded_ring_zones),
             "rings": {z: s.to_dict() for z, s in self.ring_summaries.items()},
         }
 

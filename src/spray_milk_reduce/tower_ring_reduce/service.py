@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from collections import deque
-from typing import Sequence
+from typing import Any, Sequence
 
 from spray_milk_reduce.dairy_snap_wal.contracts import DairyRuleVersion
-from spray_milk_reduce.powder_humid_norm.contracts import NormalizedPowderSample
 
-from .contracts import DoubleDouble, RetractionResult, RingAccumulatorState, TowerReductionOutput
+from .contracts import (
+    DoubleDouble,
+    ReducibleSample,
+    RetractionResult,
+    RingAccumulatorState,
+    TowerReductionOutput,
+)
 
 _RING_ZONES: tuple[str, ...] = ("upper", "middle", "lower")
 _SPLIT: float = 134217729.0  # 2**27 + 1 for exact Dekker product split
@@ -66,13 +71,37 @@ def _empty_ring_state(ring_zone: str, rule_version: int) -> RingAccumulatorState
     )
 
 
-def _leaf_state(sample: NormalizedPowderSample) -> RingAccumulatorState:
+def _sample_field_valid(sample: ReducibleSample, field_name: str) -> bool:
+    """Plain normalized samples have all fields valid; guarded samples carry flags."""
+    flag = getattr(sample, f"{field_name}_valid", None)
+    return True if flag is None else bool(flag)
+
+
+def _ring_field_masked(
+    stuck_fields: frozenset[tuple[str, str]], ring_zone: str, field_name: str
+) -> bool:
+    return (ring_zone, field_name) in stuck_fields
+
+
+def _leaf_state(
+    sample: ReducibleSample,
+    stuck_fields: frozenset[tuple[str, str]] = frozenset(),
+) -> RingAccumulatorState:
+    exhaust_ok = _sample_field_valid(sample, "exhaust") and not _ring_field_masked(
+        stuck_fields, sample.ring_zone, "exhaust"
+    )
+    speck_ok = _sample_field_valid(sample, "speck") and not _ring_field_masked(
+        stuck_fields, sample.ring_zone, "speck"
+    )
     return RingAccumulatorState(
         sample.ring_zone, sample.rule_version, 1,
         (sample.moisture_pct, 0.0), _ZERO_DD,
         (sample.norm_moisture, 0.0), _ZERO_DD,
         (sample.inlet_enthalpy_kj, 0.0),
-        (sample.exhaust_delta_norm, 0.0), (sample.speck_index, 0.0),
+        (sample.exhaust_delta_norm, 0.0) if exhaust_ok else _ZERO_DD,
+        (sample.speck_index, 0.0) if speck_ok else _ZERO_DD,
+        1 if exhaust_ok else 0,
+        1 if speck_ok else 0,
     )
 
 
@@ -110,6 +139,11 @@ class TowerRingReduceService:
     def __init__(self, rule_version: int = 1, max_history_entries: int = 32) -> None:
         self._rule_version = rule_version
         self._ring_states = {z: _empty_ring_state(z, rule_version) for z in _RING_ZONES}
+        # Unfenced cumulative state retains every ring, including quarantined
+        # ones, so scorch/recovery evaluation always sees the whole stream.
+        self._global_states = {
+            z: _empty_ring_state(z, rule_version) for z in _RING_ZONES
+        }
         self._recent_shard_states: deque[tuple[str, dict[str, RingAccumulatorState]]] = deque(
             maxlen=max(1, max_history_entries)
         )
@@ -122,6 +156,9 @@ class TowerRingReduceService:
         """Reset streaming ring accumulators when rule version switches."""
         self._rule_version = rule.rule_version
         self._ring_states = {z: _empty_ring_state(z, rule.rule_version) for z in _RING_ZONES}
+        self._global_states = {
+            z: _empty_ring_state(z, rule.rule_version) for z in _RING_ZONES
+        }
         self._recent_shard_states.clear()
 
     def merge_ring_states(
@@ -154,15 +191,24 @@ class TowerRingReduceService:
             m_mean, m_ssq, nm_mean, nm_ssq, e_mean,
             _dd_add(a.exhaust_delta_sum_dd, b.exhaust_delta_sum_dd),
             _dd_add(a.speck_sum_dd, b.speck_sum_dd),
+            a.exhaust_valid_count + b.exhaust_valid_count,
+            a.speck_valid_count + b.speck_valid_count,
         )
 
     def _binary_tree_fold(
-        self, ring_zone: str, rule_version: int, samples: Sequence[NormalizedPowderSample]
+        self,
+        ring_zone: str,
+        rule_version: int,
+        samples: Sequence[ReducibleSample],
+        stuck_fields: frozenset[tuple[str, str]] = frozenset(),
     ) -> RingAccumulatorState:
         """Sort by canonical key and fold via deterministic pairwise binary tree."""
         if not samples:
             return _empty_ring_state(ring_zone, rule_version)
-        level = [_leaf_state(s) for s in sorted(samples, key=lambda x: x.canonical_key())]
+        level = [
+            _leaf_state(s, stuck_fields)
+            for s in sorted(samples, key=lambda x: x.canonical_key())
+        ]
         while len(level) > 1:
             next_level: list[RingAccumulatorState] = []
             for idx in range(0, len(level), 2):
@@ -174,53 +220,179 @@ class TowerRingReduceService:
         return level[0]
 
     def reduce_batch(
-        self, samples: Sequence[NormalizedPowderSample], rule: DairyRuleVersion
+        self,
+        samples: Sequence[ReducibleSample],
+        rule: DairyRuleVersion,
+        excluded_ring_zones: Sequence[str] = (),
+        stuck_fields: Sequence[tuple[str, str]] = (),
     ) -> TowerReductionOutput:
         """Statelessly reduce a batch across upper, middle, and lower tower rings."""
-        grouped: dict[str, list[NormalizedPowderSample]] = {z: [] for z in _RING_ZONES}
+        excluded = frozenset(excluded_ring_zones)
+        stuck = frozenset(stuck_fields)
+        grouped: dict[str, list[ReducibleSample]] = {z: [] for z in _RING_ZONES}
         for s in samples:
-            if s.ring_zone in grouped:
+            if s.ring_zone in grouped and s.ring_zone not in excluded:
                 grouped[s.ring_zone].append(s)
         states = {
-            z: self._binary_tree_fold(z, rule.rule_version, grouped[z]) for z in _RING_ZONES
+            z: self._binary_tree_fold(z, rule.rule_version, grouped[z], stuck)
+            for z in _RING_ZONES
         }
-        return self._build_output(rule.rule_version, states)
+        return self._build_output(
+            rule.rule_version, states,
+            excluded=tuple(z for z in _RING_ZONES if z in excluded),
+        )
 
     def merge_outputs(
-        self, outputs: Sequence[TowerReductionOutput], rule: DairyRuleVersion
+        self,
+        outputs: Sequence[TowerReductionOutput],
+        rule: DairyRuleVersion,
+        excluded_ring_zones: Sequence[str] = (),
+        stuck_fields: Sequence[tuple[str, str]] = (),
     ) -> TowerReductionOutput:
         """Combine multiple sharded or micro-batch reduction outputs deterministically."""
+        excluded = frozenset(excluded_ring_zones)
+        stuck = frozenset(stuck_fields)
         merged = {z: _empty_ring_state(z, rule.rule_version) for z in _RING_ZONES}
         for out in outputs:
             for z in _RING_ZONES:
-                merged[z] = self.merge_ring_states(merged[z], out.ring_states[z])
-        return self._build_output(rule.rule_version, merged)
+                if z in excluded:
+                    continue
+                state = out.ring_states[z]
+                if (z, "exhaust") in stuck:
+                    state = self._zero_ring_field_state(state, "exhaust")
+                if (z, "speck") in stuck:
+                    state = self._zero_ring_field_state(state, "speck")
+                merged[z] = self.merge_ring_states(merged[z], state)
+        return self._build_output(
+            rule.rule_version, merged,
+            excluded=tuple(z for z in _RING_ZONES if z in excluded),
+        )
+
+    def _zero_ring_field_state(
+        self, state: RingAccumulatorState, field_name: str
+    ) -> RingAccumulatorState:
+        if field_name == "exhaust":
+            return RingAccumulatorState(
+                ring_zone=state.ring_zone,
+                rule_version=state.rule_version,
+                count=state.count,
+                moisture_mean_dd=state.moisture_mean_dd,
+                moisture_ssq_dd=state.moisture_ssq_dd,
+                norm_moisture_mean_dd=state.norm_moisture_mean_dd,
+                norm_moisture_ssq_dd=state.norm_moisture_ssq_dd,
+                enthalpy_mean_dd=state.enthalpy_mean_dd,
+                exhaust_delta_sum_dd=_ZERO_DD,
+                speck_sum_dd=state.speck_sum_dd,
+                exhaust_valid_count=0,
+                speck_valid_count=state.speck_valid_count,
+            )
+        return RingAccumulatorState(
+            ring_zone=state.ring_zone,
+            rule_version=state.rule_version,
+            count=state.count,
+            moisture_mean_dd=state.moisture_mean_dd,
+            moisture_ssq_dd=state.moisture_ssq_dd,
+            norm_moisture_mean_dd=state.norm_moisture_mean_dd,
+            norm_moisture_ssq_dd=state.norm_moisture_ssq_dd,
+            enthalpy_mean_dd=state.enthalpy_mean_dd,
+            exhaust_delta_sum_dd=state.exhaust_delta_sum_dd,
+            speck_sum_dd=_ZERO_DD,
+            exhaust_valid_count=state.exhaust_valid_count,
+            speck_valid_count=0,
+        )
+
+    def zero_ring_field(self, ring_zone: str, field_name: str) -> None:
+        """Zero one field's accumulators when its sensor latches as stuck.
+
+        Applied to both the effective and unfenced cumulative states so every
+        ingestion mode (which latches at the same logical point) converges to
+        identical sufficient statistics without retaining reading history.
+        """
+        if field_name not in ("exhaust", "speck"):
+            raise ValueError(f"Unknown guarded field: {field_name}")
+        self._ring_states[ring_zone] = self._zero_ring_field_state(
+            self._ring_states[ring_zone], field_name
+        )
+        self._global_states[ring_zone] = self._zero_ring_field_state(
+            self._global_states[ring_zone], field_name
+        )
+
+    def apply_global_shard(
+        self,
+        batch_key: str,
+        samples: Sequence[ReducibleSample],
+        rule: DairyRuleVersion,
+        stuck_fields: Sequence[tuple[str, str]] = (),
+    ) -> TowerReductionOutput:
+        """Merge a shard into the unfenced cumulative state (all rings).
+
+        ``stuck_fields`` lists ``(ring_zone, field_name)`` pairs whose field is
+        masked at leaf fold time, giving identical results across single,
+        micro-batch, whole-batch, shuffled, and sharded ingestion.
+        """
+        if rule.rule_version != self._rule_version:
+            self.reset_for_rule(rule)
+        shard_out = self.reduce_batch(samples, rule, stuck_fields=stuck_fields)
+        for z in _RING_ZONES:
+            self._global_states[z] = self.merge_ring_states(
+                self._global_states[z], shard_out.ring_states[z]
+            )
+        return self._build_output(rule.rule_version, self._global_states)
+
+    def current_global_output(self) -> TowerReductionOutput:
+        """Snapshot of the unfenced cumulative state across every ring."""
+        return self._build_output(self._rule_version, self._global_states)
 
     def apply_streaming_shard(
-        self, batch_key: str, samples: Sequence[NormalizedPowderSample], rule: DairyRuleVersion
+        self,
+        batch_key: str,
+        samples: Sequence[ReducibleSample],
+        rule: DairyRuleVersion,
+        excluded_ring_zones: Sequence[str] = (),
+        stuck_fields: Sequence[tuple[str, str]] = (),
     ) -> TowerReductionOutput:
         """Merge a new micro-batch into bounded streaming ring state."""
         if rule.rule_version != self._rule_version:
             self.reset_for_rule(rule)
-        shard_out = self.reduce_batch(samples, rule)
+        excluded = frozenset(excluded_ring_zones)
+        shard_out = self.reduce_batch(
+            samples, rule,
+            excluded_ring_zones=excluded, stuck_fields=stuck_fields,
+        )
         for z in _RING_ZONES:
+            if z in excluded:
+                continue
             self._ring_states[z] = self.merge_ring_states(
                 self._ring_states[z], shard_out.ring_states[z]
             )
         self._recent_shard_states.append((batch_key, dict(shard_out.ring_states)))
-        return self._build_output(rule.rule_version, self._ring_states)
+        return self._build_output(
+            rule.rule_version, self._ring_states,
+            excluded=tuple(z for z in _RING_ZONES if z in excluded),
+        )
 
     def retract_shard(
-        self, batch_key: str, shard_samples: Sequence[NormalizedPowderSample], rule: DairyRuleVersion
+        self,
+        batch_key: str,
+        shard_samples: Sequence[ReducibleSample],
+        rule: DairyRuleVersion,
+        excluded_ring_zones: Sequence[str] = (),
+        stuck_fields: Sequence[tuple[str, str]] = (),
     ) -> RetractionResult:
         """Exact inverse retraction of a previously committed late shard."""
         if rule.rule_version != self._rule_version:
             raise ValueError(
                 f"Cannot retract under rule v{rule.rule_version}; active is v{self._rule_version}"
             )
-        shard_out = self.reduce_batch(shard_samples, rule)
+        excluded = frozenset(excluded_ring_zones)
+        shard_out = self.reduce_batch(
+            shard_samples, rule,
+            excluded_ring_zones=excluded, stuck_fields=stuck_fields,
+        )
         retracted_total = 0
         for z in _RING_ZONES:
+            if z in excluded:
+                continue
             cur, rem = self._ring_states[z], shard_out.ring_states[z]
             if rem.count == 0:
                 continue
@@ -243,23 +415,122 @@ class TowerRingReduceService:
                 m_mean, m_ssq, nm_mean, nm_ssq, e_mean,
                 _dd_sub(cur.exhaust_delta_sum_dd, rem.exhaust_delta_sum_dd),
                 _dd_sub(cur.speck_sum_dd, rem.speck_sum_dd),
+                max(0, cur.exhaust_valid_count - rem.exhaust_valid_count),
+                max(0, cur.speck_valid_count - rem.speck_valid_count),
             )
+            gcur = self._global_states[z]
+            if rem.count <= gcur.count:
+                g_mean, g_ssq = _retract_mean_ssq(
+                    gcur.count, gcur.moisture_mean_dd, gcur.moisture_ssq_dd,
+                    rem.count, rem.moisture_mean_dd, rem.moisture_ssq_dd,
+                )
+                gn_mean, gn_ssq = _retract_mean_ssq(
+                    gcur.count, gcur.norm_moisture_mean_dd, gcur.norm_moisture_ssq_dd,
+                    rem.count, rem.norm_moisture_mean_dd, rem.norm_moisture_ssq_dd,
+                )
+                ge_mean, _ = _retract_mean_ssq(
+                    gcur.count, gcur.enthalpy_mean_dd, _ZERO_DD,
+                    rem.count, rem.enthalpy_mean_dd, _ZERO_DD,
+                )
+                self._global_states[z] = RingAccumulatorState(
+                    z, gcur.rule_version, gcur.count - rem.count,
+                    g_mean, g_ssq, gn_mean, gn_ssq, ge_mean,
+                    _dd_sub(gcur.exhaust_delta_sum_dd, rem.exhaust_delta_sum_dd),
+                    _dd_sub(gcur.speck_sum_dd, rem.speck_sum_dd),
+                    max(0, gcur.exhaust_valid_count - rem.exhaust_valid_count),
+                    max(0, gcur.speck_valid_count - rem.speck_valid_count),
+                )
         return RetractionResult(
             batch_key, rule.rule_version, retracted_total,
             self._build_output(rule.rule_version, self._ring_states),
         )
 
-    def current_output(self) -> TowerReductionOutput:
+    def current_output(
+        self, excluded_ring_zones: Sequence[str] = ()
+    ) -> TowerReductionOutput:
         """Return a snapshot view of the bounded streaming tower state."""
-        return self._build_output(self._rule_version, self._ring_states)
+        excluded = frozenset(excluded_ring_zones)
+        return self._build_output(
+            self._rule_version, self._ring_states,
+            excluded=tuple(z for z in _RING_ZONES if z in excluded),
+        )
+
+    def _serialize_states(self, states: dict[str, RingAccumulatorState]) -> dict[str, Any]:
+        return {
+            z: {
+                "count": st.count,
+                "moisture_mean_dd": list(st.moisture_mean_dd),
+                "moisture_ssq_dd": list(st.moisture_ssq_dd),
+                "norm_moisture_mean_dd": list(st.norm_moisture_mean_dd),
+                "norm_moisture_ssq_dd": list(st.norm_moisture_ssq_dd),
+                "enthalpy_mean_dd": list(st.enthalpy_mean_dd),
+                "exhaust_delta_sum_dd": list(st.exhaust_delta_sum_dd),
+                "speck_sum_dd": list(st.speck_sum_dd),
+                "exhaust_valid_count": st.exhaust_valid_count,
+                "speck_valid_count": st.speck_valid_count,
+            }
+            for z, st in states.items()
+        }
+
+    def _deserialize_states(
+        self, version: int, payload: dict[str, Any]
+    ) -> dict[str, RingAccumulatorState]:
+        states: dict[str, RingAccumulatorState] = {}
+        for z in _RING_ZONES:
+            raw = payload[z]
+            states[z] = RingAccumulatorState(
+                ring_zone=z,
+                rule_version=version,
+                count=int(raw["count"]),
+                moisture_mean_dd=tuple(raw["moisture_mean_dd"]),
+                moisture_ssq_dd=tuple(raw["moisture_ssq_dd"]),
+                norm_moisture_mean_dd=tuple(raw["norm_moisture_mean_dd"]),
+                norm_moisture_ssq_dd=tuple(raw["norm_moisture_ssq_dd"]),
+                enthalpy_mean_dd=tuple(raw["enthalpy_mean_dd"]),
+                exhaust_delta_sum_dd=tuple(raw["exhaust_delta_sum_dd"]),
+                speck_sum_dd=tuple(raw["speck_sum_dd"]),
+                exhaust_valid_count=int(raw.get("exhaust_valid_count", raw["count"])),
+                speck_valid_count=int(raw.get("speck_valid_count", raw["count"])),
+            )
+        return states
+
+    def export_checkpoint(self) -> dict[str, Any]:
+        """Serialize constant-size streaming ring state for WAL persistence."""
+        return {
+            "rule_version": self._rule_version,
+            "ring_states": self._serialize_states(self._ring_states),
+            "global_states": self._serialize_states(self._global_states),
+        }
+
+    def load_checkpoint(self, payload: dict[str, Any]) -> None:
+        """Rebuild streaming ring state from a WAL checkpoint."""
+        version = int(payload["rule_version"])
+        self._rule_version = version
+        self._ring_states = self._deserialize_states(version, payload["ring_states"])
+        if "global_states" in payload:
+            self._global_states = self._deserialize_states(
+                version, payload["global_states"]
+            )
+        else:
+            # Backward-compatible resume for older checkpoints lacking the
+            # unfenced global view.
+            self._global_states = self._deserialize_states(
+                version, payload["ring_states"]
+            )
+        self._recent_shard_states.clear()
 
     def _build_output(
-        self, rule_version: int, states: dict[str, RingAccumulatorState]
+        self,
+        rule_version: int,
+        states: dict[str, RingAccumulatorState],
+        excluded: tuple[str, ...] = (),
     ) -> TowerReductionOutput:
         summaries = {z: states[z].to_summary() for z in _RING_ZONES}
+        total = sum(0 if z in excluded else states[z].count for z in _RING_ZONES)
         return TowerReductionOutput(
             rule_version=rule_version,
-            total_valid_count=sum(states[z].count for z in _RING_ZONES),
+            total_valid_count=total,
             ring_states=dict(states),
             ring_summaries=summaries,
+            excluded_ring_zones=excluded,
         )
